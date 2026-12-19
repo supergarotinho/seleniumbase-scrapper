@@ -24,6 +24,53 @@ from helpers import (
 logger = logging.getLogger(__name__)
 
 
+def parse_request_headers(extra_http_headers):
+    """The headers and the cookies of the request.
+
+    The headers come as "Name:Value;Name2:Value2". The cookies of a header
+    "Cookie" are separated by ";", so a fragment that has no ":" is a cookie of
+    the header before it, and not a header of its own.
+
+    Returns the headers and the cookies as a tuple of a dictionary and a list.
+    """
+    headers = {}
+    cookies = []
+    fragments = [f.strip() for f in (extra_http_headers or '').split(';') if f.strip()]
+    in_cookie = False
+
+    for fragment in fragments:
+        if in_cookie and '=' in fragment:
+            cookie_name, _, cookie_value = fragment.partition('=')
+            cookies.append((cookie_name.strip(), cookie_value.strip()))
+            continue
+
+        if ':' not in fragment:
+            continue
+
+        name, _, value = fragment.partition(':')
+        name = name.strip()
+        value = value.strip()
+
+        if not name:
+            continue
+
+        if name.lower() == 'cookie':
+            in_cookie = True
+
+            for cookie in value.split(';'):
+                cookie_name, _, cookie_value = cookie.partition('=')
+
+                if cookie_name.strip():
+                    cookies.append((cookie_name.strip(), cookie_value.strip()))
+
+            continue
+
+        in_cookie = False
+        headers[name] = value
+
+    return headers, cookies
+
+
 def register_routes(app, cache_dir, user_scripts_dir, screenshots_dir, 
                     default_cache, default_full_content, default_screenshot,
                     default_user_scripts, default_user_scripts_timeout,
@@ -110,6 +157,9 @@ def register_routes(app, cache_dir, user_scripts_dir, screenshots_dir,
             timezone = request.args.get('timezone', default_timezone)
             http_credentials = request.args.get('http-credentials', default_http_credentials)
             extra_http_headers = request.args.get('extra-http-headers', default_extra_http_headers)
+            # The proxy of the request. The image of the project does not read it,
+            # so a store that blocks a data centre connection needs this image.
+            proxy = request.args.get('proxy') or os.getenv('DEFAULT_PROXY', '')
             
             # Build query object for cache key
             # Note: 'cache' parameter is excluded because it doesn't affect content
@@ -133,6 +183,7 @@ def register_routes(app, cache_dir, user_scripts_dir, screenshots_dir,
                 'user-agent': user_agent,
                 'locale': locale,
                 'timezone': timezone,
+                'proxy': proxy,
             }
             
             # Generate cache key
@@ -162,6 +213,34 @@ def register_routes(app, cache_dir, user_scripts_dir, screenshots_dir,
                 'uc': use_uc_mode,
                 'incognito': incognito,
             }
+
+            # SeleniumBase knows a set of devices, and the default of the
+            # image is not one of them, so it is only given when it is a
+            # device that SeleniumBase emulates.
+            if device and device.lower() != 'desktop chrome':
+                driver_kwargs['device'] = device
+
+            # SeleniumBase takes the proxy without the user and the password, and
+            # the password apart.
+            if proxy:
+                proxy_parts = urlparse(proxy if '//' in proxy else '//' + proxy)
+                proxy_host = proxy_parts.hostname or ''
+
+                if proxy_parts.port:
+                    proxy_host = f"{proxy_host}:{proxy_parts.port}"
+
+                if proxy_host:
+                    driver_kwargs['proxy'] = proxy_host
+
+                if proxy_parts.username:
+                    proxy_auth = proxy_parts.username
+
+                    if proxy_parts.password:
+                        proxy_auth = f"{proxy_auth}:{proxy_parts.password}"
+
+                    driver_kwargs['proxy_auth'] = proxy_auth
+
+                logger.info(f"Browser proxy: {proxy_host}")
             
             # Note: SeleniumBase Driver may not support all these options directly
             # We'll use what's available and log warnings for unsupported features
@@ -173,13 +252,70 @@ def register_routes(app, cache_dir, user_scripts_dir, screenshots_dir,
                 # Set timeout (convert milliseconds to seconds)
                 if timeout > 0:
                     driver.set_page_load_timeout(timeout / 1000.0)
+
+                # The event that ends the load of the page
+                page_load_strategy = {
+                    'load': 'normal',
+                    'domcontentloaded': 'eager',
+                    'networkidle': 'normal',
+                    'commit': 'none',
+                }.get(wait_until)
+
+                if page_load_strategy:
+                    try:
+                        driver.set_page_load_strategy(page_load_strategy)
+                    except Exception as e:
+                        logger.warning(f"Page load strategy not applied: {e}")
                 
                 # Set viewport size if specified
                 if viewport_width and viewport_height:
                     driver.set_window_size(viewport_width, viewport_height)
                 
+                # The headers, the cookies and the locale of the request.
+                # A store that shows the price of the destination of the buyer,
+                # such as AliExpress, needs the cookie of the store.
+                headers, cookies = parse_request_headers(extra_http_headers)
+
+                if locale:
+                    try:
+                        driver.execute_cdp_cmd('Emulation.setLocaleOverride', {'locale': locale})
+                    except Exception as e:
+                        logger.warning(f"Locale not applied: {e}")
+
+                if timezone:
+                    try:
+                        driver.execute_cdp_cmd('Emulation.setTimezoneOverride', {'timezoneId': timezone})
+                    except Exception as e:
+                        logger.warning(f"Timezone not applied: {e}")
+
+                if user_agent:
+                    try:
+                        driver.execute_cdp_cmd('Network.setUserAgentOverride', {'userAgent': user_agent})
+                    except Exception as e:
+                        logger.warning(f"User agent not applied: {e}")
+
+                if headers:
+                    try:
+                        driver.execute_cdp_cmd('Network.setExtraHTTPHeaders', {'headers': headers})
+                    except Exception as e:
+                        logger.warning(f"Extra headers not applied: {e}")
+
                 # Navigate to the URL
                 driver.get(url)
+
+                # The cookies are set on the page of the store, because a cookie
+                # can only be set on the domain of the page.
+                if cookies:
+                    for cookie_name, cookie_value in cookies:
+                        try:
+                            driver.add_cookie({'name': cookie_name, 'value': cookie_value})
+                        except Exception as e:
+                            logger.warning(f"Cookie {cookie_name} not set: {e}")
+
+                    try:
+                        driver.refresh()
+                    except Exception as e:
+                        logger.warning(f"Page not reloaded after the cookies: {e}")
                 
                 # Run user scripts if specified
                 if user_scripts:
