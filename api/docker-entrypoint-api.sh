@@ -5,6 +5,19 @@ set -e
 API_HOST="${API_HOST:-0.0.0.0}"
 API_PORT="${API_PORT:-3000}"
 
+# A browser with a window is harder to tell apart from a browser of a person
+# than a browser without one, and some stores only answer a browser with a
+# window. A window needs a display, and the image has Xvfb, so the image starts
+# a virtual one.
+if ! pgrep -x Xvfb >/dev/null 2>&1; then
+    Xvfb :99 -screen 0 1920x1080x24 -nolisten tcp >/dev/null 2>&1 &
+
+    for _ in $(seq 1 20); do
+        pgrep -x Xvfb >/dev/null 2>&1 && break
+        sleep 0.2
+    done
+fi
+
 echo "***** SeleniumBase Docker Machine with API *****"
 echo "Starting SeleniumBase API Server on ${API_HOST}:${API_PORT}..."
 

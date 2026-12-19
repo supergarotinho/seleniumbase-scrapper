@@ -160,6 +160,14 @@ def register_routes(app, cache_dir, user_scripts_dir, screenshots_dir,
             # The proxy of the request. The image of the project does not read it,
             # so a store that blocks a data centre connection needs this image.
             proxy = request.args.get('proxy') or os.getenv('DEFAULT_PROXY', '')
+            # A browser with a window is harder to tell apart from a browser of
+            # a person than a browser without one, and some stores only answer
+            # a browser with a window.
+            headless = parse_bool_param(request.args.get('headless'), os.getenv('DEFAULT_HEADLESS', 'true').lower() == 'true')
+            # The URLs that the browser must not load, the way a blocker of ads
+            # and trackers of the browser stops the script of the bot manager of
+            # a store.
+            block = parse_list_param(request.args.get('block'), os.getenv('DEFAULT_BLOCK', ''))
             
             # Build query object for cache key
             # Note: 'cache' parameter is excluded because it doesn't affect content
@@ -209,7 +217,7 @@ def register_routes(app, cache_dir, user_scripts_dir, screenshots_dir,
             # Initialize SeleniumBase Driver with configuration
             driver_kwargs = {
                 'browser': 'chrome',
-                'headless': True,
+                'headless': headless,
                 'uc': use_uc_mode,
                 'incognito': incognito,
             }
@@ -246,6 +254,8 @@ def register_routes(app, cache_dir, user_scripts_dir, screenshots_dir,
             # We'll use what's available and log warnings for unsupported features
             
             driver = None
+            session_cookies = []
+
             try:
                 driver = Driver(**driver_kwargs)
                 
@@ -300,6 +310,12 @@ def register_routes(app, cache_dir, user_scripts_dir, screenshots_dir,
                     except Exception as e:
                         logger.warning(f"Extra headers not applied: {e}")
 
+                if block:
+                    try:
+                        driver.execute_cdp_cmd('Network.setBlockedURLs', {'urls': block})
+                    except Exception as e:
+                        logger.warning(f"Blocked URLs not applied: {e}")
+
                 # Navigate to the URL
                 driver.get(url)
 
@@ -347,6 +363,21 @@ def register_routes(app, cache_dir, user_scripts_dir, screenshots_dir,
                     # Give time for lazy-loaded content
                     time.sleep(0.5)
                 
+                # The cookies of the session of the browser, read before the
+                # browser closes, so a request that follows the page of the
+                # browser can carry them.
+                session_cookies = []
+
+                try:
+                    for cookie in driver.get_cookies():
+                        name = cookie.get('name')
+                        value = cookie.get('value')
+
+                        if name and value is not None:
+                            session_cookies.append(f"{name}={value}")
+                except Exception as e:
+                    logger.warning(f"Cookies not read: {e}")
+
                 # Get the final URL after redirects
                 final_url = driver.current_url
                 
@@ -478,6 +509,7 @@ def register_routes(app, cache_dir, user_scripts_dir, screenshots_dir,
                 'id': result_id,
                 'url': final_url,
                 'domain': domain,
+                'cookies': '; '.join(session_cookies),
                 'title': title,
                 'byline': byline,
                 'excerpt': excerpt,

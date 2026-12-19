@@ -4,6 +4,9 @@ SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 ENV PYTHONUNBUFFERED=1
 ENV PYTHONIOENCODING=UTF-8
 
+# The display of the browser with a window (Xvfb), started by the entrypoint.
+ENV DISPLAY=:99
+
 # API version
 ARG API_VERSION=latest
 ENV API_VERSION=${API_VERSION}
